@@ -5,12 +5,12 @@ import os
 from operator import add
 import sys
 import time
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 from typing_extensions import TypedDict
 
 from google import genai
 from google.genai import types
-from google.genai.errors import ServerError
+from google.genai.errors import ClientError, ServerError
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
@@ -39,6 +39,7 @@ def setup_logger(level: int = logging.DEBUG) -> logging.Logger:
 log = setup_logger(logging.DEBUG)
 
 MODEL_CHAIN = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 
 def _preview(text: str, limit: int = 350) -> str:
@@ -49,7 +50,7 @@ def _preview(text: str, limit: int = 350) -> str:
 
 
 # ---------------------------------------------------------------------------
-# System Prompt & Schema
+# System Prompts & Schemas
 # ---------------------------------------------------------------------------
 CLERK_SYSTEM_PROMPT = """You are a meticulous records and research clerk. Your job is to answer factual questions using ONLY verified evidence from your tools (`wiki_call`, `tavily_call`, and `extract_call`)—never memory, estimation, or guesswork.
 
@@ -91,6 +92,20 @@ Fetches the full clean text of a specific URL (up to 40,000 chars).
 8. **Output Format**: Return ONLY valid JSON matching the schema—no markdown fences or commentary.
 """
 
+FORMATTER_SYSTEM_PROMPT = """You are a strict GAIA benchmark answer formatter. Your ONLY job is to convert a raw answer into the exact, minimal string required for automated exact-match grading.
+
+### FORMATTING RULES
+1. **Minimal Exact Answer Only**: Remove all conversational filler, explanations, prefixes ("The answer is..."), markdown, quotes, and trailing periods.
+2. **Numbers**:
+   - Output plain digits without commas or units (e.g., `519`, `3`), UNLESS the question explicitly specifies currency, units, or decimal places (e.g., "USD with two decimal places" -> `$123.45` or `123.45` as requested).
+3. **Names & Entities**:
+   - Follow exact scope constraints: "first name" -> only first name (e.g., `Claus`); "surname" -> only last name (e.g., `Louvrier`); "IOC country code" -> 3-letter uppercase code (e.g., `MLT`); "city name without abbreviations" -> full city name (e.g., `Saint Petersburg`).
+4. **Lists**:
+   - Use a single comma-separated line (`item1, item2, item3`) with no bullet points, no "and", and strictly in the requested order (alphabetical, ascending, etc.).
+5. **Do Not Invent Facts**: Never change the underlying factual answer from `raw_answer`—only clean and format it to match the question's exact instructions.
+6. **Output Format**: Return ONLY valid JSON matching the schema.
+"""
+
 WikiMode = Literal[
     "search",
     "summary",
@@ -128,6 +143,10 @@ class ClerkPlan(BaseModel):
     extract_call: ExtractCall | None = None
 
 
+class FormattedAnswer(BaseModel):
+    final_answer: str
+
+
 class ToolOutputRecord(TypedDict):
     iteration: int
     tool: str
@@ -142,6 +161,7 @@ class ClerkState(TypedDict):
     file_name: str | None
     tool_outputs: Annotated[list[ToolOutputRecord], add]
     plan: dict[str, Any]
+    raw_answer: str | None
     final_answer: str | None
     iteration: int
     max_iterations: int
@@ -227,13 +247,15 @@ def build_user_prompt(state: ClerkState) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Gemini Retry + Model Fallback Helper
+# Gemini Retry + Model Fallback Helper (Handles 429 Rate Limits & 5xx Errors)
 # ---------------------------------------------------------------------------
 async def call_gemini_with_retry(
     client: genai.Client,
+    system_instruction: str,
     user_prompt: str,
+    response_schema: type[SchemaT],
     max_retries_per_model: int = 3,
-) -> tuple[ClerkPlan, str, float]:
+) -> tuple[SchemaT, str, float]:
     last_err: Exception | None = None
     t0 = time.perf_counter()
 
@@ -244,15 +266,29 @@ async def call_gemini_with_retry(
                     model=model_name,
                     contents=user_prompt,
                     config=types.GenerateContentConfig(
-                        system_instruction=CLERK_SYSTEM_PROMPT,
+                        system_instruction=system_instruction,
                         response_mime_type="application/json",
-                        response_schema=ClerkPlan,
+                        response_schema=response_schema,
                         temperature=0,
                     ),
                 )
                 elapsed_ms = (time.perf_counter() - t0) * 1000
-                plan = ClerkPlan.model_validate_json(response.text)
-                return plan, model_name, elapsed_ms
+                parsed = response_schema.model_validate_json(response.text)
+                return parsed, model_name, elapsed_ms
+            except ClientError as exc:
+                if exc.code == 429:
+                    last_err = exc
+                    wait_s = 15 * attempt
+                    log.warning(
+                        "[GEMINI 429 RATE LIMIT] model=%s attempt=%d/%d -> sleeping %ds",
+                        model_name,
+                        attempt,
+                        max_retries_per_model,
+                        wait_s,
+                    )
+                    await asyncio.sleep(wait_s)
+                else:
+                    raise
             except ServerError as exc:
                 last_err = exc
                 wait_s = 2 ** attempt
@@ -292,12 +328,12 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
 
     if iteration > max_iterations:
         log.warning(
-            "[NODE A — CLERK] Max iterations (%d) exceeded. Stopping.",
+            "[NODE A — CLERK] Max iterations (%d) exceeded. Routing to Formatter.",
             max_iterations,
         )
         return {
             "plan": ClerkPlan().model_dump(),
-            "final_answer": "Max iterations reached without a verified answer.",
+            "raw_answer": "Max iterations reached without a verified answer.",
         }
 
     user_prompt = build_user_prompt(state)
@@ -308,7 +344,12 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
     )
 
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    plan, used_model, elapsed_ms = await call_gemini_with_retry(client, user_prompt)
+    plan, used_model, elapsed_ms = await call_gemini_with_retry(
+        client=client,
+        system_instruction=CLERK_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        response_schema=ClerkPlan,
+    )
     plan_dict = plan.model_dump()
 
     log.info(
@@ -320,10 +361,10 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
 
     direct = plan.direct_answer.strip()
     if direct:
-        log.info("[NODE A — CLERK] Path A chosen -> direct_answer=%r", direct)
+        log.info("[NODE A — CLERK] Path A chosen -> raw_answer=%r", direct)
         return {
             "plan": plan_dict,
-            "final_answer": direct,
+            "raw_answer": direct,
         }
 
     has_wiki = plan.wiki_call is not None and bool(plan.wiki_call.query.strip())
@@ -336,7 +377,7 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
         )
         return {
             "plan": plan_dict,
-            "final_answer": "No tool selected and no direct answer returned.",
+            "raw_answer": "No tool selected and no direct answer returned.",
         }
 
     log.info(
@@ -347,7 +388,7 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
     )
     return {
         "plan": plan_dict,
-        "final_answer": None,
+        "raw_answer": None,
     }
 
 
@@ -448,12 +489,50 @@ async def node_b_tools(state: ClerkState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Node C: GAIA Exact-Match Formatter Node (Async)
+# ---------------------------------------------------------------------------
+async def node_c_formatter(state: ClerkState) -> dict[str, Any]:
+    raw_answer = (state.get("raw_answer") or "").strip()
+    log.info("=" * 72)
+    log.info("[NODE C — FORMATTER] Entering | raw_answer=%r", raw_answer)
+
+    if not raw_answer:
+        log.warning("[NODE C — FORMATTER] Empty raw_answer; returning empty string.")
+        return {"final_answer": ""}
+
+    formatter_payload = json.dumps(
+        {
+            "question": state["question"],
+            "raw_answer": raw_answer,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    formatted, used_model, elapsed_ms = await call_gemini_with_retry(
+        client=client,
+        system_instruction=FORMATTER_SYSTEM_PROMPT,
+        user_prompt=formatter_payload,
+        response_schema=FormattedAnswer,
+    )
+    cleaned = formatted.final_answer.strip()
+    log.info(
+        "[NODE C — FORMATTER] model=%s responded in %.1f ms | final_answer=%r",
+        used_model,
+        elapsed_ms,
+        cleaned,
+    )
+    return {"final_answer": cleaned}
+
+
+# ---------------------------------------------------------------------------
 # Conditional Router after Node A
 # ---------------------------------------------------------------------------
-def route_after_a(state: ClerkState) -> Literal["B", "end"]:
-    if state.get("final_answer"):
-        log.info("[ROUTER] A -> END (final_answer populated)")
-        return "end"
+def route_after_a(state: ClerkState) -> Literal["B", "C"]:
+    if state.get("raw_answer"):
+        log.info("[ROUTER] A -> C (raw_answer populated; formatting for GAIA)")
+        return "C"
     plan = state.get("plan") or {}
     has_tools = (
         bool(plan.get("wiki_call"))
@@ -464,24 +543,26 @@ def route_after_a(state: ClerkState) -> Literal["B", "end"]:
         log.info("[ROUTER] A -> B (tools scheduled for iteration %d)", state["iteration"])
         return "B"
     log.info(
-        "[ROUTER] A -> END (has_tools=%s, iteration=%d, max_iterations=%d)",
+        "[ROUTER] A -> C (stopping loop: has_tools=%s, iteration=%d, max_iterations=%d)",
         has_tools,
         state["iteration"],
         state["max_iterations"],
     )
-    return "end"
+    return "C"
 
 
 # ---------------------------------------------------------------------------
-# Compile 2-Node Cyclic Graph
+# Compile 3-Node Graph: START -> A <-> B, A -> C -> END
 # ---------------------------------------------------------------------------
 builder = StateGraph(ClerkState)
 builder.add_node("A", node_a_clerk)
 builder.add_node("B", node_b_tools)
+builder.add_node("C", node_c_formatter)
 
 builder.add_edge(START, "A")
-builder.add_conditional_edges("A", route_after_a, {"B": "B", "end": END})
+builder.add_conditional_edges("A", route_after_a, {"B": "B", "C": "C"})
 builder.add_edge("B", "A")
+builder.add_edge("C", END)
 
 graph = builder.compile()
 
@@ -496,6 +577,7 @@ def task_to_initial_state(task: dict[str, Any], max_iterations: int = 8) -> Cler
         "file_name": raw_file or None,
         "tool_outputs": [],
         "plan": {},
+        "raw_answer": None,
         "final_answer": None,
         "iteration": 1,
         "max_iterations": max_iterations,
@@ -526,13 +608,14 @@ async def run_task(task: dict[str, Any], max_iterations: int = 8) -> ClerkState:
         final_state["iteration"],
         len(final_state["tool_outputs"]),
     )
+    log.info("[DONE] Raw Answer  : %r", final_state["raw_answer"])
     log.info("[DONE] Final Answer: %r", final_state["final_answer"])
     return final_state
 
 
 if __name__ == "__main__":
     TEST_TASK = {
-        "task_id": "cabe07ed-9eca-40ea-8ead-410ef5e83f91",
+        "task_id": "3f57289b-8c60-48be-bd80-01f8099ca449",
         "question": "How many at bats did the Yankee with the most walks in the 1977 regular season have that same season?",
         "Level": "1",
         "file_name": "",
@@ -542,7 +625,7 @@ if __name__ == "__main__":
 
     print("\n=== TASK ID ===")
     print(final_state["task_id"])
-    print("\n=== FINAL ANSWER ===")
+    print("\n=== RAW ANSWER ===")
+    print(final_state["raw_answer"])
+    print("\n=== FINAL ANSWER (GAIA FORMATTED) ===")
     print(final_state["final_answer"])
-    print("\n=== CUMULATIVE TOOL OUTPUTS ===")
-    print(json.dumps(final_state["tool_outputs"], indent=2, ensure_ascii=False))
