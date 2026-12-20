@@ -12,8 +12,9 @@ from google import genai
 from google.genai import types
 from google.genai.errors import ServerError
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from tools.tavily_search import extract_tavily, search_tavily
 from tools.wiki_search import query_wikipedia
 
 
@@ -50,36 +51,44 @@ def _preview(text: str, limit: int = 350) -> str:
 # ---------------------------------------------------------------------------
 # System Prompt & Schema
 # ---------------------------------------------------------------------------
-CLERK_SYSTEM_PROMPT = """You are a meticulous records and research clerk. Your job is to answer factual questions using ONLY verified evidence from English Wikipedia via `wiki_call`—never memory, estimation, or guesswork.
+CLERK_SYSTEM_PROMPT = """You are a meticulous records and research clerk. Your job is to answer factual questions using ONLY verified evidence from your tools (`wiki_call`, `tavily_call`, and `extract_call`)—never memory, estimation, or guesswork.
 
 ### YOUR TASK
-Analyze the user's question and any Wikipedia evidence already collected in `tool_outputs`:
-- **Path A (Final Answer Ready):** Once `tool_outputs` contains direct, verified Wikipedia evidence that proves the answer (or if the question is pure self-contained logic/math needing no external facts), populate `direct_answer` and set `wiki_call` to `null`.
-- **Path B (More Wikipedia Evidence Needed):** Leave `direct_answer` as `""` and populate `wiki_call` with the next best Wikipedia lookup.
+Analyze the user's question and any evidence already collected in `tool_outputs`:
+- **Path A (Final Answer Ready):** Once `tool_outputs` contains direct, verified evidence that proves the answer (or if the question is pure self-contained logic/math needing no external facts), populate `direct_answer` and set all tool fields to `null`.
+- **Path B (More Evidence Needed):** Leave `direct_answer` as `""` and populate one or more of `wiki_call`, `tavily_call`, or `extract_call`.
 
-### AVAILABLE `wiki_call` MODES
-1. `search`: Keyword search across English Wikipedia. Use this first when you don't know the exact article title.
-   - `query`: Concise keywords (e.g., `"Mercedes Sosa discography"`).
-2. `summary`: Fetches the lead/intro plain text of an exact article title.
-   - `query`: Exact Wikipedia page title.
-3. `sections`: Fetches the Table of Contents (section indices and headings) of an exact article title. Use this before reading long articles or tables.
-   - `query`: Exact Wikipedia page title.
-4. `section`: Fetches the raw wikitext (including tables/lists) of a single section index returned by `sections`.
-   - `query`: Exact Wikipedia page title.
-   - `section`: Section index string (e.g., `"5"`).
-5. `full_text`: Fetches full plain text of an exact article title (capped at 12,000 chars).
-   - `query`: Exact Wikipedia page title.
-6. `revisions`: Fetches the historical wikitext of an exact article title as of a specific ISO timestamp (e.g., `"2022-12-31T23:59:59Z"`). Use this whenever the question specifies a past year/date version of Wikipedia.
-   - `query`: Exact Wikipedia page title.
-   - `as_of`: ISO 8601 UTC timestamp string.
+### TOOL 1: `wiki_call` (English Wikipedia API)
+Use for encyclopedic facts, discographies, rosters, tables, biographies, or questions explicitly mentioning English Wikipedia / historical Wikipedia versions.
+Modes:
+1. `search`: Keyword search across English Wikipedia. Use first when you don't know the exact title.
+2. `summary`: Lead/intro plain text of an exact article title.
+3. `sections`: Table of Contents (section indices and headings) of an exact article title. For lists/tables, jump straight from `search` to `sections`.
+4. `section`: Raw wikitext (including tables/lists) of a single `section` index from `sections`.
+5. `full_text`: Full plain text of an exact article title (capped at 12,000 chars).
+6. `revisions`: Historical wikitext of an exact article title as of an ISO timestamp (`as_of`, e.g., `"2022-12-31T23:59:59Z"`).
 7. `opensearch`: Prefix/autocomplete lookup for ambiguous titles.
 
+### TOOL 2: `tavily_call` (Web Search Engine)
+Use for non-Wikipedia sources (textbooks, news articles, academic papers, LibreTexts, Universe Today, stats sites) or when Wikipedia doesn't have the answer.
+- `query`: **Keep queries short (4–7 keywords).** Do NOT paste the full question or combine many quoted phrases—long queries trigger SEO spam pages. First locate the source document (e.g., `Introductory Chemistry 1.E Exercises Alviar-Agnew`), then read it with `extract_call`.
+- `include_domains`: Whenever the question names a specific website/publisher (e.g., LibreTexts -> `["libretexts.org"]`, Universe Today -> `["universetoday.com"]`), ALWAYS set `include_domains` to filter out spam.
+- `max_results`: Default `5`.
+- `include_raw_content`: Keep `false` by default; use `extract_call` on the exact best URL instead.
+
+### TOOL 3: `extract_call` (Full-Page Reader)
+Fetches the full clean text of a specific URL (up to 40,000 chars).
+- `url`: Must be an exact `http://` or `https://` URL already given in the question or returned by `tavily_call` / `wiki_call`. **NEVER invent or guess a URL.**
+
 ### STRICT RULES
-1. **Wikipedia Only**: Never answer factual questions from pre-trained memory. Every fact must come from `tool_outputs`.
-2. **Use `revisions` for Historical Constraints**: If the question says "latest 2022 version of English Wikipedia", use `mode="revisions"` with `as_of="2022-12-31T23:59:59Z"`.
-3. **Avoid Repeating Calls**: Never request the exact same `wiki_call` parameters twice. If a lookup didn't have the answer, try a different article title, section, or mode.
-4. **Abstain if Missing**: If Wikipedia clearly does not contain the answer after thorough searching, set `direct_answer` to `"Not found on Wikipedia."` and `wiki_call` to `null`.
-5. **Output Format**: Return ONLY valid JSON matching the schema—no markdown fences or commentary.
+1. **Verified Evidence Only**: Never answer factual questions from pre-trained memory. Every fact must come from `tool_outputs`.
+2. **Use `revisions` for Historical Wikipedia Constraints**: If the question specifies a past year/date version of Wikipedia, use `wiki_call` with `mode="revisions"` and `as_of`.
+3. **Avoid Repeating Calls**: Never request the exact same tool parameters twice.
+4. **Never Run More Than 2 Consecutive Web Searches**: After at most 2 `tavily_call` searches, you MUST call `extract_call` on the best matching URL from your results instead of searching again. Target concepts often use synonyms on the actual page (e.g., "horse doctor" instead of "equine veterinarian"), so snippets alone will miss them.
+5. **Extract Matching URLs Immediately**: If `tavily_call` returns a URL whose title/path/metadata matches the target document (e.g., `1.E:_Exercises` with matching authors/license), IMMEDIATELY call `extract_call` on that URL. Ignore `"Error"` banners or header boilerplate in snippets.
+6. **Never Abstain Before Extracting**: Never return `"Not found."` if a matching URL was returned and you have not read it with `extract_call`.
+7. **Verify Role/Constraint Match**: Never return a name or value unless the text explicitly confirms it matches every constraint in the question.
+8. **Output Format**: Return ONLY valid JSON matching the schema—no markdown fences or commentary.
 """
 
 WikiMode = Literal[
@@ -101,9 +110,22 @@ class WikiCall(BaseModel):
     as_of: str = ""
 
 
+class TavilyCall(BaseModel):
+    query: str
+    max_results: int = 5
+    include_raw_content: bool = False
+    include_domains: list[str] = Field(default_factory=list)
+
+
+class ExtractCall(BaseModel):
+    url: str
+
+
 class ClerkPlan(BaseModel):
     direct_answer: str = ""
     wiki_call: WikiCall | None = None
+    tavily_call: TavilyCall | None = None
+    extract_call: ExtractCall | None = None
 
 
 class ToolOutputRecord(TypedDict):
@@ -126,7 +148,7 @@ class ClerkState(TypedDict):
 
 
 # ---------------------------------------------------------------------------
-# Async Wikipedia Adapter
+# Async Tool Adapters
 # ---------------------------------------------------------------------------
 async def run_wikipedia_call(call: WikiCall) -> str:
     kwargs: dict[str, Any] = {
@@ -146,14 +168,61 @@ async def run_wikipedia_call(call: WikiCall) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
+async def run_tavily_call(call: TavilyCall) -> str:
+    domains = [d.strip() for d in call.include_domains if d.strip()]
+    log.debug(
+        "  [tavily] Requesting search_tavily(query=%r, max_results=%d, include_domains=%s, include_raw_content=%s)",
+        call.query.strip(),
+        call.max_results,
+        domains,
+        call.include_raw_content,
+    )
+    result = await search_tavily(
+        query=call.query.strip(),
+        max_results=call.max_results,
+        search_depth="advanced",
+        include_answer=False,
+        include_raw_content=call.include_raw_content,
+        raw_content_max_chars=4000,
+        include_domains=domains or None,
+    )
+    return json.dumps(result, ensure_ascii=False)
+
+
+async def run_extract_call(call: ExtractCall) -> str:
+    url = call.url.strip()
+    log.debug("  [extract] Requesting extract_tavily(url=%r, max_chars=40000)", url)
+    result = await extract_tavily(url=url, max_chars=40000)
+    return json.dumps(result, ensure_ascii=False)
+
+
+def _count_consecutive_tavily_calls(tool_outputs: list[ToolOutputRecord]) -> int:
+    count = 0
+    for rec in reversed(tool_outputs):
+        if rec["tool"] == "tavily_tool":
+            count += 1
+        elif rec["tool"] == "extract_tool":
+            break
+    return count
+
+
 def build_user_prompt(state: ClerkState) -> str:
-    payload = {
+    tool_outputs = state.get("tool_outputs", [])
+    consec_tavily = _count_consecutive_tavily_calls(tool_outputs)
+
+    payload: dict[str, Any] = {
         "iteration": state["iteration"],
         "max_iterations": state["max_iterations"],
         "task_id": state.get("task_id", ""),
         "question": state["question"],
-        "tool_outputs": state.get("tool_outputs", []),
+        "tool_outputs": tool_outputs,
     }
+    if consec_tavily >= 2:
+        payload["system_hint"] = (
+            "You have run 2+ consecutive web searches without extracting a page. "
+            "Do NOT run another tavily_call. Pick the best matching URL from your "
+            "previous results and call extract_call on it now."
+        )
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
@@ -228,7 +297,7 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
         )
         return {
             "plan": ClerkPlan().model_dump(),
-            "final_answer": "Max iterations reached without a verified Wikipedia answer.",
+            "final_answer": "Max iterations reached without a verified answer.",
         }
 
     user_prompt = build_user_prompt(state)
@@ -257,18 +326,24 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
             "final_answer": direct,
         }
 
-    if plan.wiki_call is None or not plan.wiki_call.query.strip():
+    has_wiki = plan.wiki_call is not None and bool(plan.wiki_call.query.strip())
+    has_tavily = plan.tavily_call is not None and bool(plan.tavily_call.query.strip())
+    has_extract = plan.extract_call is not None and bool(plan.extract_call.url.strip())
+
+    if not (has_wiki or has_tavily or has_extract):
         log.warning(
-            "[NODE A — CLERK] Empty plan (no direct_answer and no wiki_call). Stopping."
+            "[NODE A — CLERK] Empty plan (no direct_answer and no tool calls). Stopping."
         )
         return {
             "plan": plan_dict,
-            "final_answer": "No Wikipedia lookup selected and no direct answer returned.",
+            "final_answer": "No tool selected and no direct answer returned.",
         }
 
     log.info(
-        "[NODE A — CLERK] Path B chosen -> wiki_call=%s",
-        plan.wiki_call.model_dump(),
+        "[NODE A — CLERK] Path B chosen -> wiki=%s | tavily=%s | extract=%s",
+        plan.wiki_call.model_dump() if has_wiki else None,
+        plan.tavily_call.model_dump() if has_tavily else None,
+        plan.extract_call.model_dump() if has_extract else None,
     )
     return {
         "plan": plan_dict,
@@ -277,53 +352,86 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Node B: Async Wikipedia Tool Execution Node
+# Node B: Async Tool Execution Node (Wikipedia + Tavily Search + Extract)
 # ---------------------------------------------------------------------------
+async def _execute_with_guard(
+    tool_name: str,
+    call_sig: str,
+    prior_calls: set[tuple[str, str]],
+    coro_fn,
+) -> str:
+    if (tool_name, call_sig) in prior_calls:
+        log.warning("[NODE B — TOOLS] Skipping duplicate %s | %s", tool_name, call_sig)
+        return "[skipped_duplicate] Already executed with identical parameters. Try a different query, domain, or URL."
+
+    log.info("[NODE B — TOOLS] Calling %s(%s)...", tool_name, call_sig)
+    t0 = time.perf_counter()
+    try:
+        result = await coro_fn()
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        log.info(
+            "[NODE B — TOOLS] %s succeeded in %.1f ms | output_len=%d | preview=%s",
+            tool_name,
+            elapsed_ms,
+            len(result),
+            _preview(result, 300),
+        )
+        return result
+    except Exception as exc:
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        result = f"[tool_error] {type(exc).__name__}: {exc}"
+        log.error(
+            "[NODE B — TOOLS] %s FAILED in %.1f ms | error=%s",
+            tool_name,
+            elapsed_ms,
+            result,
+        )
+        return result
+
+
 async def node_b_tools(state: ClerkState) -> dict[str, Any]:
     plan = state.get("plan") or {}
     iteration = state["iteration"]
-    wiki_call_data = plan.get("wiki_call")
+    prior_calls = {(rec["tool"], rec["input"]) for rec in state.get("tool_outputs", [])}
     new_records: list[ToolOutputRecord] = []
 
     log.info("-" * 72)
-    log.info("[NODE B — TOOLS] Entering | executing wiki_call for iteration=%d", iteration)
+    log.info("[NODE B — TOOLS] Entering | executing plan for iteration=%d", iteration)
 
-    if wiki_call_data:
-        call = WikiCall.model_validate(wiki_call_data)
-        call_signature = json.dumps(call.model_dump(), sort_keys=True, ensure_ascii=False)
-        prior_calls = {(rec["tool"], rec["input"]) for rec in state.get("tool_outputs", [])}
-
-        if ("wikipedia_tool", call_signature) in prior_calls:
-            log.warning("[NODE B — TOOLS] Skipping duplicate wiki_call | %s", call_signature)
-            result = "[skipped_duplicate] Already executed with identical parameters. Try a different mode, section, or title."
-        else:
-            log.info("[NODE B — TOOLS] Calling wikipedia_tool(%s)...", call_signature)
-            t0 = time.perf_counter()
-            try:
-                result = await run_wikipedia_call(call)
-                elapsed_ms = (time.perf_counter() - t0) * 1000
-                log.info(
-                    "[NODE B — TOOLS] wikipedia_tool succeeded in %.1f ms | output_len=%d | preview=%s",
-                    elapsed_ms,
-                    len(result),
-                    _preview(result, 300),
-                )
-            except Exception as exc:
-                elapsed_ms = (time.perf_counter() - t0) * 1000
-                result = f"[tool_error] {type(exc).__name__}: {exc}"
-                log.error(
-                    "[NODE B — TOOLS] wikipedia_tool FAILED in %.1f ms | error=%s",
-                    elapsed_ms,
-                    result,
-                )
-
+    # 1. Wikipedia Call
+    wiki_data = plan.get("wiki_call")
+    if wiki_data and (wiki_data.get("query") or "").strip():
+        call = WikiCall.model_validate(wiki_data)
+        sig = json.dumps(call.model_dump(), sort_keys=True, ensure_ascii=False)
+        output = await _execute_with_guard(
+            "wikipedia_tool", sig, prior_calls, lambda c=call: run_wikipedia_call(c)
+        )
         new_records.append(
-            {
-                "iteration": iteration,
-                "tool": "wikipedia_tool",
-                "input": call_signature,
-                "output": result,
-            }
+            {"iteration": iteration, "tool": "wikipedia_tool", "input": sig, "output": output}
+        )
+
+    # 2. Tavily Search Call
+    tavily_data = plan.get("tavily_call")
+    if tavily_data and (tavily_data.get("query") or "").strip():
+        call = TavilyCall.model_validate(tavily_data)
+        sig = json.dumps(call.model_dump(), sort_keys=True, ensure_ascii=False)
+        output = await _execute_with_guard(
+            "tavily_tool", sig, prior_calls, lambda c=call: run_tavily_call(c)
+        )
+        new_records.append(
+            {"iteration": iteration, "tool": "tavily_tool", "input": sig, "output": output}
+        )
+
+    # 3. Tavily Extract Call
+    extract_data = plan.get("extract_call")
+    if extract_data and (extract_data.get("url") or "").strip():
+        call = ExtractCall.model_validate(extract_data)
+        sig = json.dumps(call.model_dump(), sort_keys=True, ensure_ascii=False)
+        output = await _execute_with_guard(
+            "extract_tool", sig, prior_calls, lambda c=call: run_extract_call(c)
+        )
+        new_records.append(
+            {"iteration": iteration, "tool": "extract_tool", "input": sig, "output": output}
         )
 
     next_iter = iteration + 1
@@ -347,13 +455,17 @@ def route_after_a(state: ClerkState) -> Literal["B", "end"]:
         log.info("[ROUTER] A -> END (final_answer populated)")
         return "end"
     plan = state.get("plan") or {}
-    has_wiki_call = bool(plan.get("wiki_call"))
-    if has_wiki_call and state["iteration"] <= state["max_iterations"]:
-        log.info("[ROUTER] A -> B (wiki_call scheduled for iteration %d)", state["iteration"])
+    has_tools = (
+        bool(plan.get("wiki_call"))
+        or bool(plan.get("tavily_call"))
+        or bool(plan.get("extract_call"))
+    )
+    if has_tools and state["iteration"] <= state["max_iterations"]:
+        log.info("[ROUTER] A -> B (tools scheduled for iteration %d)", state["iteration"])
         return "B"
     log.info(
-        "[ROUTER] A -> END (has_wiki_call=%s, iteration=%d, max_iterations=%d)",
-        has_wiki_call,
+        "[ROUTER] A -> END (has_tools=%s, iteration=%d, max_iterations=%d)",
+        has_tools,
         state["iteration"],
         state["max_iterations"],
     )
@@ -374,7 +486,7 @@ builder.add_edge("B", "A")
 graph = builder.compile()
 
 
-def task_to_initial_state(task: dict[str, Any], max_iterations: int = 6) -> ClerkState:
+def task_to_initial_state(task: dict[str, Any], max_iterations: int = 8) -> ClerkState:
     """Convert a raw benchmark task object into a fresh ClerkState."""
     raw_file = (task.get("file_name") or "").strip()
     state: ClerkState = {
@@ -400,10 +512,10 @@ def task_to_initial_state(task: dict[str, Any], max_iterations: int = 6) -> Cler
     return state
 
 
-async def run_task(task: dict[str, Any], max_iterations: int = 6) -> ClerkState:
+async def run_task(task: dict[str, Any], max_iterations: int = 8) -> ClerkState:
     t0 = time.perf_counter()
     initial_state = task_to_initial_state(task, max_iterations=max_iterations)
-    final_state = await graph.ainvoke(initial_state, config={"recursion_limit": 25})
+    final_state = await graph.ainvoke(initial_state, config={"recursion_limit": 30})
     total_ms = (time.perf_counter() - t0) * 1000
 
     log.info("#" * 72)
@@ -420,8 +532,8 @@ async def run_task(task: dict[str, Any], max_iterations: int = 6) -> ClerkState:
 
 if __name__ == "__main__":
     TEST_TASK = {
-        "task_id": "8e867cd7-cff9-4e6c-867a-ff5ddc2550be",
-        "question": "What is the first name of the only Malko Competition recipient from the 20th Century (after 1977) whose nationality on record is a country that no longer exists?",
+        "task_id": "cabe07ed-9eca-40ea-8ead-410ef5e83f91",
+        "question": "How many at bats did the Yankee with the most walks in the 1977 regular season have that same season?",
         "Level": "1",
         "file_name": "",
     }
