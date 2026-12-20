@@ -1,5 +1,4 @@
 import asyncio
-from collections.abc import Awaitable, Callable
 import json
 import logging
 import os
@@ -15,9 +14,7 @@ from google.genai.errors import ServerError
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 
-from tools.page_fetcher import fetch_page
-from tools.tavily_search import search_tavily
-from tools.wiki_search import search_wikipedia
+from tools.wiki_search import query_wikipedia
 
 
 # ---------------------------------------------------------------------------
@@ -53,47 +50,60 @@ def _preview(text: str, limit: int = 350) -> str:
 # ---------------------------------------------------------------------------
 # System Prompt & Schema
 # ---------------------------------------------------------------------------
-CLERK_SYSTEM_PROMPT = """You are a meticulous records and research clerk. Your job is to answer factual questions using ONLY verified evidence from your tools—never memory, estimation, or guesswork.
+CLERK_SYSTEM_PROMPT = """You are a meticulous records and research clerk. Your job is to answer factual questions using ONLY verified evidence from English Wikipedia via `wiki_call`—never memory, estimation, or guesswork.
 
 ### YOUR TASK
-Analyze the user's question, any attached file metadata, and any URLs or evidence already present in the context:
-- **Path A (Direct Resolution — No External Facts Needed):** If the question can be solved with 100% certainty using pure logic, arithmetic, string/text manipulation, or information already explicitly provided in the prompt/context (requiring zero external lookup or file reading), populate `direct_answer` and leave all tool fields as `""`.
-- **Path B (Tool Lookup Needed):** If the question requires any external facts, web/Wikipedia lookups, URL fetching, or reading an attached file, leave `direct_answer` as `""` and populate ONLY the tools that can be validly executed right now with known inputs.
+Analyze the user's question and any Wikipedia evidence already collected in `tool_outputs`:
+- **Path A (Final Answer Ready):** Once `tool_outputs` contains direct, verified Wikipedia evidence that proves the answer (or if the question is pure self-contained logic/math needing no external facts), populate `direct_answer` and set `wiki_call` to `null`.
+- **Path B (More Wikipedia Evidence Needed):** Leave `direct_answer` as `""` and populate `wiki_call` with the next best Wikipedia lookup.
 
-### AVAILABLE TOOLS
-1. `search_tool`: Web search engine (Tavily) for discovering relevant URLs, locating specific facts, and cross-referencing sources.
-- Input format: A concise, keyword-focused search query string.
-2. `wikipedia_tool`: Direct lookup for English Wikipedia articles (returns matching page titles, URLs, and short lead extracts).
-- Input format: The exact canonical page title or concise topic on English Wikipedia (e.g., `"Mercedes Sosa"` or `"Mercedes Sosa discography"`), NOT a full sentence.
-3. `page_fetcher_tool`: Full-page content reader (`fetch_page`) for extracting complete text, tables, or PDF content from a known web address. Use this when a Wikipedia lead extract or search snippet does not contain the full table/list needed.
-- Input format: A valid, exact `http://` or `https://` URL. **CRITICAL:** Never guess or fabricate a URL. Leave this as `""` unless an exact URL is explicitly given in the question or already returned by a previous tool step.
-4. `attachment_tool`: File reader and processor for files attached to or referenced by the question (e.g., spreadsheets, PDFs, images, audio, or code files).
-- Input format: The exact filename or file path provided in the question metadata (e.g., `"7bd855d8-463d-4ed5-93ca-5fe35145f733.xlsx"`). **CRITICAL:** Leave this as `""` if no file is attached or named in the question metadata.
+### AVAILABLE `wiki_call` MODES
+1. `search`: Keyword search across English Wikipedia. Use this first when you don't know the exact article title.
+   - `query`: Concise keywords (e.g., `"Mercedes Sosa discography"`).
+2. `summary`: Fetches the lead/intro plain text of an exact article title.
+   - `query`: Exact Wikipedia page title.
+3. `sections`: Fetches the Table of Contents (section indices and headings) of an exact article title. Use this before reading long articles or tables.
+   - `query`: Exact Wikipedia page title.
+4. `section`: Fetches the raw wikitext (including tables/lists) of a single section index returned by `sections`.
+   - `query`: Exact Wikipedia page title.
+   - `section`: Section index string (e.g., `"5"`).
+5. `full_text`: Fetches full plain text of an exact article title (capped at 12,000 chars).
+   - `query`: Exact Wikipedia page title.
+6. `revisions`: Fetches the historical wikitext of an exact article title as of a specific ISO timestamp (e.g., `"2022-12-31T23:59:59Z"`). Use this whenever the question specifies a past year/date version of Wikipedia.
+   - `query`: Exact Wikipedia page title.
+   - `as_of`: ISO 8601 UTC timestamp string.
+7. `opensearch`: Prefix/autocomplete lookup for ambiguous titles.
 
 ### STRICT RULES
-1. **Never Use Parametric Memory for Facts**: Only populate `direct_answer` for self-contained logic, math, or text processing—never for trivia, dates, biographies, or world facts. If unsure, use a tool.
-2. **No Invented Inputs**: Never invent URLs for `page_fetcher_tool` or filenames for `attachment_tool`.
-3. **Prioritize Attachments When Present**: If the question references an attached file, populate `attachment_tool` with its exact filename/path first.
-4. **Respect Source Constraints**: Incorporate any source constraints (e.g., "English Wikipedia", "2022 version", specific dates) into `search_tool` and target the exact entity title in `wikipedia_tool`.
-5. **Output Format**: Return ONLY valid JSON matching the exact schema below—no markdown fences, no commentary, and no extra keys.
-
-### PLAN TEMPLATE
-{
-"direct_answer": "",
-"search_tool": "",
-"wikipedia_tool": "",
-"page_fetcher_tool": "",
-"attachment_tool": ""
-}
+1. **Wikipedia Only**: Never answer factual questions from pre-trained memory. Every fact must come from `tool_outputs`.
+2. **Use `revisions` for Historical Constraints**: If the question says "latest 2022 version of English Wikipedia", use `mode="revisions"` with `as_of="2022-12-31T23:59:59Z"`.
+3. **Avoid Repeating Calls**: Never request the exact same `wiki_call` parameters twice. If a lookup didn't have the answer, try a different article title, section, or mode.
+4. **Abstain if Missing**: If Wikipedia clearly does not contain the answer after thorough searching, set `direct_answer` to `"Not found on Wikipedia."` and `wiki_call` to `null`.
+5. **Output Format**: Return ONLY valid JSON matching the schema—no markdown fences or commentary.
 """
+
+WikiMode = Literal[
+    "search",
+    "summary",
+    "full_text",
+    "sections",
+    "section",
+    "revisions",
+    "opensearch",
+]
+
+
+class WikiCall(BaseModel):
+    mode: WikiMode
+    query: str
+    limit: int = 5
+    section: str = ""
+    as_of: str = ""
 
 
 class ClerkPlan(BaseModel):
     direct_answer: str = ""
-    search_tool: str = ""
-    wikipedia_tool: str = ""
-    page_fetcher_tool: str = ""
-    attachment_tool: str = ""
+    wiki_call: WikiCall | None = None
 
 
 class ToolOutputRecord(TypedDict):
@@ -116,67 +126,24 @@ class ClerkState(TypedDict):
 
 
 # ---------------------------------------------------------------------------
-# Async Tool Adapters
+# Async Wikipedia Adapter
 # ---------------------------------------------------------------------------
-async def run_search_tool(query: str) -> str:
-    log.debug("  [tavily] Requesting search_tavily(query=%r, max_results=5, depth='advanced')", query)
-    result = await search_tavily(
-        query=query,
-        max_results=5,
-        search_depth="advanced",
-        include_answer=True,
-        include_raw_content=True,
-        raw_content_max_chars=4000,
-    )
-    urls = [r.get("url", "") for r in result.get("results", [])]
-    log.debug("  [tavily] Returned %d results | URLs=%s", len(urls), urls)
+async def run_wikipedia_call(call: WikiCall) -> str:
+    kwargs: dict[str, Any] = {
+        "query": call.query.strip(),
+        "mode": call.mode,
+        "limit": call.limit,
+    }
+    if call.section.strip():
+        kwargs["section"] = call.section.strip()
+    if call.as_of.strip():
+        kwargs["as_of"] = call.as_of.strip()
+
+    log.debug("  [wiki] Requesting query_wikipedia(%s)", kwargs)
+    result = await query_wikipedia(**kwargs)
+    if result is None:
+        return json.dumps({"mode": call.mode, "query": call.query, "result": None})
     return json.dumps(result, ensure_ascii=False)
-
-
-async def run_wikipedia_tool(title_or_query: str) -> str:
-    log.debug("  [wiki] Requesting search_wikipedia(query=%r, max_results=5, sentences=5)", title_or_query)
-    response = await search_wikipedia(
-        query=title_or_query,
-        max_results=5,
-        sentences=5,
-    )
-    hits = [(a.title, a.url) for a in response.results]
-    log.debug("  [wiki] Returned %d articles | Hits=%s", len(hits), hits)
-    return json.dumps(response.model_dump(), ensure_ascii=False)
-
-
-async def run_page_fetcher_tool(url: str) -> str:
-    log.debug("  [fetcher] Requesting fetch_page(url=%r, max_chars=25000)", url)
-    result = await fetch_page(
-        url=url,
-        max_chars=25000,
-    )
-    log.debug(
-        "  [fetcher] status=%s | doc_type=%s | chars=%s | truncated=%s",
-        result.get("status_code"),
-        result.get("doc_type"),
-        result.get("char_count"),
-        result.get("truncated"),
-    )
-    return json.dumps(result, ensure_ascii=False)
-
-
-async def run_attachment_tool(file_name: str) -> str:
-    log.warning("  [attachment] Stub invoked for file_name=%r", file_name)
-    return (
-        f"[attachment_tool_unimplemented] File '{file_name}' was requested, "
-        "but multimodal/file attachment processing is not yet wired."
-    )
-
-
-TOOL_REGISTRY: dict[str, Callable[[str], Awaitable[str]]] = {
-    "search_tool": run_search_tool,
-    "wikipedia_tool": run_wikipedia_tool,
-    "page_fetcher_tool": run_page_fetcher_tool,
-    "attachment_tool": run_attachment_tool,
-}
-
-TOOL_KEYS = ("search_tool", "wikipedia_tool", "page_fetcher_tool", "attachment_tool")
 
 
 def build_user_prompt(state: ClerkState) -> str:
@@ -185,7 +152,6 @@ def build_user_prompt(state: ClerkState) -> str:
         "max_iterations": state["max_iterations"],
         "task_id": state.get("task_id", ""),
         "question": state["question"],
-        "file_name": state.get("file_name") or "",
         "tool_outputs": state.get("tool_outputs", []),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -256,18 +222,13 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
     )
 
     if iteration > max_iterations:
-        last_output = (
-            state["tool_outputs"][-1]["output"]
-            if state["tool_outputs"]
-            else "Max iterations reached without an answer."
-        )
         log.warning(
-            "[NODE A — CLERK] Max iterations (%d) exceeded. Stopping with fallback.",
+            "[NODE A — CLERK] Max iterations (%d) exceeded. Stopping.",
             max_iterations,
         )
         return {
             "plan": ClerkPlan().model_dump(),
-            "final_answer": last_output,
+            "final_answer": "Max iterations reached without a verified Wikipedia answer.",
         }
 
     user_prompt = build_user_prompt(state)
@@ -296,22 +257,19 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
             "final_answer": direct,
         }
 
-    selected_tools = [k for k in TOOL_KEYS if (plan_dict.get(k) or "").strip()]
-    if not selected_tools:
-        fallback = (
-            state["tool_outputs"][-1]["output"]
-            if state["tool_outputs"]
-            else "No tool selected and no direct answer returned."
-        )
+    if plan.wiki_call is None or not plan.wiki_call.query.strip():
         log.warning(
-            "[NODE A — CLERK] Empty plan (no direct_answer and no tools). Returning fallback."
+            "[NODE A — CLERK] Empty plan (no direct_answer and no wiki_call). Stopping."
         )
         return {
             "plan": plan_dict,
-            "final_answer": fallback,
+            "final_answer": "No Wikipedia lookup selected and no direct answer returned.",
         }
 
-    log.info("[NODE A — CLERK] Path B chosen -> queued tools=%s", selected_tools)
+    log.info(
+        "[NODE A — CLERK] Path B chosen -> wiki_call=%s",
+        plan.wiki_call.model_dump(),
+    )
     return {
         "plan": plan_dict,
         "final_answer": None,
@@ -319,67 +277,52 @@ async def node_a_clerk(state: ClerkState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Node B: Async Tool Execution Node
+# Node B: Async Wikipedia Tool Execution Node
 # ---------------------------------------------------------------------------
 async def node_b_tools(state: ClerkState) -> dict[str, Any]:
     plan = state.get("plan") or {}
     iteration = state["iteration"]
-    prior_calls = {(rec["tool"], rec["input"]) for rec in state.get("tool_outputs", [])}
+    wiki_call_data = plan.get("wiki_call")
     new_records: list[ToolOutputRecord] = []
 
     log.info("-" * 72)
-    log.info("[NODE B — TOOLS] Entering | executing plan for iteration=%d", iteration)
+    log.info("[NODE B — TOOLS] Entering | executing wiki_call for iteration=%d", iteration)
 
-    for tool_name in TOOL_KEYS:
-        arg = (plan.get(tool_name) or "").strip()
-        if not arg:
-            continue
+    if wiki_call_data:
+        call = WikiCall.model_validate(wiki_call_data)
+        call_signature = json.dumps(call.model_dump(), sort_keys=True, ensure_ascii=False)
+        prior_calls = {(rec["tool"], rec["input"]) for rec in state.get("tool_outputs", [])}
 
-        if (tool_name, arg) in prior_calls:
-            log.warning(
-                "[NODE B — TOOLS] Skipping duplicate call | tool=%s | input=%r",
-                tool_name,
-                arg,
-            )
-            new_records.append(
-                {
-                    "iteration": iteration,
-                    "tool": tool_name,
-                    "input": arg,
-                    "output": "[skipped_duplicate] Already executed with identical input in an earlier iteration.",
-                }
-            )
-            continue
-
-        fn = TOOL_REGISTRY[tool_name]
-        log.info("[NODE B — TOOLS] Calling %s(input=%r)...", tool_name, arg)
-        t0 = time.perf_counter()
-        try:
-            result = await fn(arg)
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            log.info(
-                "[NODE B — TOOLS] %s succeeded in %.1f ms | output_len=%d | preview=%s",
-                tool_name,
-                elapsed_ms,
-                len(str(result)),
-                _preview(str(result), 300),
-            )
-        except Exception as exc:
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            result = f"[tool_error] {type(exc).__name__}: {exc}"
-            log.error(
-                "[NODE B — TOOLS] %s FAILED in %.1f ms | error=%s",
-                tool_name,
-                elapsed_ms,
-                result,
-            )
+        if ("wikipedia_tool", call_signature) in prior_calls:
+            log.warning("[NODE B — TOOLS] Skipping duplicate wiki_call | %s", call_signature)
+            result = "[skipped_duplicate] Already executed with identical parameters. Try a different mode, section, or title."
+        else:
+            log.info("[NODE B — TOOLS] Calling wikipedia_tool(%s)...", call_signature)
+            t0 = time.perf_counter()
+            try:
+                result = await run_wikipedia_call(call)
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                log.info(
+                    "[NODE B — TOOLS] wikipedia_tool succeeded in %.1f ms | output_len=%d | preview=%s",
+                    elapsed_ms,
+                    len(result),
+                    _preview(result, 300),
+                )
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                result = f"[tool_error] {type(exc).__name__}: {exc}"
+                log.error(
+                    "[NODE B — TOOLS] wikipedia_tool FAILED in %.1f ms | error=%s",
+                    elapsed_ms,
+                    result,
+                )
 
         new_records.append(
             {
                 "iteration": iteration,
-                "tool": tool_name,
-                "input": arg,
-                "output": str(result),
+                "tool": "wikipedia_tool",
+                "input": call_signature,
+                "output": result,
             }
         )
 
@@ -404,13 +347,13 @@ def route_after_a(state: ClerkState) -> Literal["B", "end"]:
         log.info("[ROUTER] A -> END (final_answer populated)")
         return "end"
     plan = state.get("plan") or {}
-    has_tools = any((plan.get(k) or "").strip() for k in TOOL_KEYS)
-    if has_tools and state["iteration"] <= state["max_iterations"]:
-        log.info("[ROUTER] A -> B (tools scheduled for iteration %d)", state["iteration"])
+    has_wiki_call = bool(plan.get("wiki_call"))
+    if has_wiki_call and state["iteration"] <= state["max_iterations"]:
+        log.info("[ROUTER] A -> B (wiki_call scheduled for iteration %d)", state["iteration"])
         return "B"
     log.info(
-        "[ROUTER] A -> END (has_tools=%s, iteration=%d, max_iterations=%d)",
-        has_tools,
+        "[ROUTER] A -> END (has_wiki_call=%s, iteration=%d, max_iterations=%d)",
+        has_wiki_call,
         state["iteration"],
         state["max_iterations"],
     )
@@ -478,7 +421,7 @@ async def run_task(task: dict[str, Any], max_iterations: int = 6) -> ClerkState:
 if __name__ == "__main__":
     TEST_TASK = {
         "task_id": "8e867cd7-cff9-4e6c-867a-ff5ddc2550be",
-        "question": "How many studio albums were published by Mercedes Sosa between 2000 and 2009 (included)? You can use the latest 2022 version of english wikipedia.",
+        "question": "What is the first name of the only Malko Competition recipient from the 20th Century (after 1977) whose nationality on record is a country that no longer exists?",
         "Level": "1",
         "file_name": "",
     }

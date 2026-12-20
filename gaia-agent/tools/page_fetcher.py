@@ -3,6 +3,8 @@ import requests
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
+__all__ = ["fetch_page"]
+
 HEADERS = {"User-Agent": "gaia-agent/1.0 (contact: developer@example.com)"}
 TEST_URL = "https://en.wikipedia.org/wiki/Mercedes_Sosa"
 

@@ -1,134 +1,212 @@
-import json
-import logging
-import time
-import requests
-
-# Configure exhaustive console logging
-logging.basicConfig(
-    level=logging.DEBUG,
-    format="%(asctime)s | %(levelname)-8s | %(funcName)s:%(lineno)d | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-logger = logging.getLogger("wiki_search")
-
-# Enable verbose HTTP wire-level logging from urllib3/requests
-logging.getLogger("urllib3").setLevel(logging.DEBUG)
+import asyncio
+import re
+import urllib.parse
+from typing import Any, Literal
+import httpx
 
 WIKI_API = "https://en.wikipedia.org/w/api.php"
-HEADERS = {"User-Agent": "gaia-agent/1.0 (contact: developer@example.com)"}
+HEADERS = {"User-Agent": "gaia-agent/1.0 (omwakude-gaia-agent)"}
 
-# Set your query string here — this will be sent every time you run the script
-SEARCH_QUERY = "only Featured Article on English Wikipedia about a dinosaur that was promoted in November 2016?"
-
-
-def get_relevant_article(query: str) -> str:
-    logger.info("=== Starting Wikipedia article fetch ===")
-    logger.debug(f"Input query={query!r} (length={len(query)})")
-
-    if not query or not query.strip():
-        logger.warning("Empty or whitespace-only query provided; returning empty string.")
-        return ""
-
-    params = {
-        "action": "query",
-        "generator": "search",
-        "gsrsearch": query,
-        "gsrlimit": 1,
-        "prop": "extracts",
-        "explaintext": 1,
-        "redirects": 1,
-        "format": "json",
-    }
-
-    logger.debug(f"Target endpoint: {WIKI_API}")
-    logger.debug(f"Request headers: {HEADERS}")
-    logger.debug(f"Request query params: {json.dumps(params, indent=2)}")
-
-    start_time = time.perf_counter()
-    try:
-        logger.info("Sending HTTP GET request to MediaWiki Action API...")
-        res = requests.get(WIKI_API, params=params, headers=HEADERS, timeout=15)
-        elapsed_ms = (time.perf_counter() - start_time) * 1000
-
-        logger.info(
-            f"Received HTTP {res.status_code} ({res.reason}) in {elapsed_ms:.2f} ms"
-        )
-        logger.debug(f"Final resolved URL: {res.url}")
-        logger.debug(f"Response headers: {dict(res.headers)}")
-        logger.debug(f"Raw response byte length: {len(res.content)} bytes")
-
-        if res.status_code == 429:
-            logger.error(
-                f"Rate limited (429)! Retry-After={res.headers.get('Retry-After')}"
-            )
-
-        res.raise_for_status()
-
-    except requests.exceptions.Timeout as e:
-        elapsed_ms = (time.perf_counter() - start_time) * 1000
-        logger.exception(f"Request timed out after {elapsed_ms:.2f} ms: {e}")
-        raise
-    except requests.exceptions.HTTPError as e:
-        logger.exception(f"HTTP error occurred: {e} | Body preview: {res.text[:500]!r}")
-        raise
-    except requests.exceptions.RequestException as e:
-        logger.exception(f"Network/request failure: {e}")
-        raise
-
-    try:
-        payload = res.json()
-        logger.debug(f"Top-level JSON keys: {list(payload.keys())}")
-    except ValueError as e:
-        logger.exception(f"Failed to parse JSON response: {e} | Raw text: {res.text[:500]!r}")
-        raise
-
-    if "warnings" in payload:
-        logger.warning(f"MediaWiki API warnings: {json.dumps(payload['warnings'])}")
-    if "error" in payload:
-        logger.error(f"MediaWiki API error payload: {json.dumps(payload['error'])}")
-
-    query_block = payload.get("query", {})
-    logger.debug(f"'query' block keys: {list(query_block.keys())}")
-
-    if "normalized" in query_block:
-        logger.debug(f"Title normalizations applied: {query_block['normalized']}")
-    if "redirects" in query_block:
-        logger.info(f"Redirects followed: {query_block['redirects']}")
-
-    pages = query_block.get("pages", {})
-    logger.info(f"Number of pages returned in 'pages' dict: {len(pages)}")
-
-    if not pages:
-        logger.warning(f"No matching Wikipedia pages found for query={query!r}.")
-        return ""
-
-    logger.debug(f"Returned page IDs: {list(pages.keys())}")
-    page_id, page = next(iter(pages.items()))
-
-    logger.info(
-        f"Selected page -> pageid={page_id}, title={page.get('title')!r}, ns={page.get('ns')}"
-    )
-    logger.debug(f"Selected page object keys: {list(page.keys())}")
-
-    if "missing" in page:
-        logger.warning(f"Page marked as 'missing' by MediaWiki: {page}")
-
-    extract = page.get("extract", "")
-    line_count = len(extract.splitlines()) if extract else 0
-    word_count = len(extract.split()) if extract else 0
-
-    logger.info(
-        f"Extracted article text: {len(extract)} chars, {word_count} words, {line_count} lines"
-    )
-    logger.debug(f"Extract preview (first 200 chars): {extract[:200]!r}")
-    logger.debug(f"Extract preview (last 200 chars): {extract[-200:]!r}")
-    logger.info("=== Completed Wikipedia article fetch ===")
-
-    return extract
+QueryMode = Literal[
+    "search",
+    "summary",
+    "full_text",
+    "sections",
+    "section",
+    "revisions",
+    "opensearch",
+    "raw",
+]
 
 
-if __name__ == "__main__":
-    article_text = get_relevant_article(SEARCH_QUERY)
-    logger.info(f"Returned string length to caller: {len(article_text)}")
-    print("\n--- ARTICLE OUTPUT ---\n")
-    print(article_text)
+def _make_url(title: str) -> str:
+    slug = urllib.parse.quote(title.replace(" ", "_"), safe=":/()'")
+    return f"https://en.wikipedia.org/wiki/{slug}"
+
+
+def _strip_html(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", text)
+
+
+async def _wiki_get(params: dict[str, Any], max_retries: int = 3) -> dict[str, Any]:
+    params = {"format": "json", "formatversion": "2", **params}
+    async with httpx.AsyncClient(headers=HEADERS, timeout=15.0) as client:
+        for attempt in range(max_retries):
+            resp = await client.get(WIKI_API, params=params)
+            if resp.status_code in (429, 503) and attempt < max_retries - 1:
+                retry_after = float(resp.headers.get("Retry-After", 2 ** attempt))
+                print(f"[WIKI] HTTP {resp.status_code}, retrying in {retry_after}s...")
+                await asyncio.sleep(retry_after)
+                continue
+            resp.raise_for_status()
+            return resp.json()
+    return {}
+
+
+async def query_wikipedia(
+    query: str = "",
+    mode: QueryMode = "search",
+    *,
+    limit: int = 5,
+    section: str | int | None = None,
+    as_of: str | None = None,         # ISO timestamp for mode="revisions", e.g. "2022-12-31T23:59:59Z"
+    max_chars: int | None = 12000,    # Set None for no truncation
+    namespace: int = 0,               # 0 = main articles
+    raw_params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """
+    Unified MediaWiki Action API helper.
+    - mode="search":     Keyword search (returns top `limit` hits with title, url, snippet)
+    - mode="summary":    Lead/intro plain text of exact article `query`
+    - mode="full_text":  Full plain text of exact article `query`
+    - mode="sections":   Table of Contents (section index + title) of exact article `query`
+    - mode="section":    Specific section content (plain text + raw wikitext for tables)
+    - mode="revisions":  Historical wikitext of `query` as of `as_of` timestamp
+    - mode="opensearch": Prefix/autocomplete search
+    - mode="raw":        Pass any custom MediaWiki API `raw_params` dict directly
+    """
+    if mode == "search":
+        data = await _wiki_get({
+            "action": "query",
+            "list": "search",
+            "srsearch": query,
+            "srlimit": limit,
+            "srnamespace": namespace,
+        })
+        hits = data.get("query", {}).get("search", [])
+        if not hits:
+            print(f"[WIKI:search] No article found for: {query}")
+            return None
+        results = [
+            {
+                "title": h["title"],
+                "url": _make_url(h["title"]),
+                "snippet": _strip_html(h.get("snippet", "")),
+            }
+            for h in hits
+        ]
+        print(f"[WIKI:search] {query!r} -> {len(results)} hits (top: {results[0]['title']})")
+        return {"mode": mode, "results": results}
+
+    if mode in ("summary", "full_text"):
+        params: dict[str, Any] = {
+            "action": "query",
+            "prop": "extracts",
+            "titles": query,
+            "explaintext": 1,
+            "redirects": 1,
+        }
+        if mode == "summary":
+            params["exintro"] = 1
+        data = await _wiki_get(params)
+        pages = data.get("query", {}).get("pages", [])
+        if not pages or pages[0].get("missing"):
+            print(f"[WIKI:{mode}] Page not found: {query}")
+            return None
+        page = pages[0]
+        text = page.get("extract", "")
+        if max_chars is not None and len(text) > max_chars:
+            text = text[:max_chars] + "\n...[truncated]"
+        title = page["title"]
+        print(f"[WIKI:{mode}] {title} ({len(text)} chars)")
+        return {"mode": mode, "title": title, "url": _make_url(title), "content": text}
+
+    if mode == "sections":
+        data = await _wiki_get({
+            "action": "parse",
+            "page": query,
+            "prop": "sections",
+            "redirects": 1,
+        })
+        if "error" in data:
+            print(f"[WIKI:sections] Error for {query}: {data['error'].get('info')}")
+            return None
+        parsed = data["parse"]
+        sections = [
+            {"index": s["index"], "line": _strip_html(s["line"]), "level": s["level"]}
+            for s in parsed.get("sections", [])
+        ]
+        title = parsed["title"]
+        print(f"[WIKI:sections] {title} -> {len(sections)} sections")
+        return {"mode": mode, "title": title, "url": _make_url(title), "sections": sections}
+
+    if mode == "section":
+        if section is None:
+            raise ValueError("`section` index is required for mode='section'")
+        data = await _wiki_get({
+            "action": "parse",
+            "page": query,
+            "prop": "wikitext",
+            "section": str(section),
+            "redirects": 1,
+        })
+        if "error" in data:
+            print(f"[WIKI:section] Error for {query}#{section}: {data['error'].get('info')}")
+            return None
+        parsed = data["parse"]
+        text = parsed.get("wikitext", "")
+        if max_chars is not None and len(text) > max_chars:
+            text = text[:max_chars] + "\n...[truncated]"
+        title = parsed["title"]
+        print(f"[WIKI:section] {title} [section={section}] ({len(text)} chars)")
+        return {
+            "mode": mode,
+            "title": title,
+            "section": str(section),
+            "url": _make_url(title),
+            "content": text,
+        }
+
+    if mode == "revisions":
+        params = {
+            "action": "query",
+            "prop": "revisions",
+            "titles": query,
+            "rvprop": "timestamp|content",
+            "rvslots": "main",
+            "rvlimit": 1,
+            "redirects": 1,
+        }
+        if as_of:
+            params["rvstart"] = as_of
+            params["rvdir"] = "older"
+        data = await _wiki_get(params)
+        pages = data.get("query", {}).get("pages", [])
+        if not pages or pages[0].get("missing") or not pages[0].get("revisions"):
+            print(f"[WIKI:revisions] No revision found for {query} (as_of={as_of})")
+            return None
+        page = pages[0]
+        rev = page["revisions"][0]
+        content = rev["slots"]["main"]["content"]
+        if max_chars is not None and len(content) > max_chars:
+            content = content[:max_chars] + "\n...[truncated]"
+        title = page["title"]
+        print(f"[WIKI:revisions] {title} @ {rev['timestamp']} ({len(content)} chars)")
+        return {
+            "mode": mode,
+            "title": title,
+            "timestamp": rev["timestamp"],
+            "url": _make_url(title),
+            "content": content,
+        }
+
+    if mode == "opensearch":
+        data = await _wiki_get({
+            "action": "opensearch",
+            "search": query,
+            "limit": limit,
+            "namespace": namespace,
+        })
+        titles, urls = data[1], data[3]
+        results = [{"title": t, "url": u} for t, u in zip(titles, urls)]
+        print(f"[WIKI:opensearch] {query!r} -> {len(results)} suggestions")
+        return {"mode": mode, "results": results}
+
+    if mode == "raw":
+        if not raw_params:
+            raise ValueError("`raw_params` dict is required for mode='raw'")
+        data = await _wiki_get(raw_params)
+        print(f"[WIKI:raw] keys={list(data.keys())}")
+        return {"mode": mode, "data": data}
+
+    raise ValueError(f"Unsupported mode: {mode}")
