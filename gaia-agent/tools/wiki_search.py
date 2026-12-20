@@ -1,147 +1,134 @@
-from contextlib import asynccontextmanager
-from typing import Any
+import json
+import logging
+import time
+import requests
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query
-import httpx
-from pydantic import BaseModel, Field
+# Configure exhaustive console logging
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s | %(levelname)-8s | %(funcName)s:%(lineno)d | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("wiki_search")
 
-WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
-DEFAULT_HEADERS = {
-    "User-Agent": "FastAPI-Wiki-Client/1.0 (contact@example.com)",
-}
+# Enable verbose HTTP wire-level logging from urllib3/requests
+logging.getLogger("urllib3").setLevel(logging.DEBUG)
 
+WIKI_API = "https://en.wikipedia.org/w/api.php"
+HEADERS = {"User-Agent": "gaia-agent/1.0 (contact: developer@example.com)"}
 
-class WikipediaArticle(BaseModel):
-    page_id: int
-    title: str
-    url: str
-    extract: str = ""
-    word_count: int = 0
-
-
-class WikipediaSearchResponse(BaseModel):
-    query: str
-    results: list[WikipediaArticle] = Field(default_factory=list)
+# Set your query string here — this will be sent every time you run the script
+SEARCH_QUERY = "only Featured Article on English Wikipedia about a dinosaur that was promoted in November 2016?"
 
 
-async def search_wikipedia(
-    query: str,
-    max_results: int = 5,
-    sentences: int = 3,
-    client: httpx.AsyncClient | None = None,
-    timeout: float = 10.0,
-) -> WikipediaSearchResponse:
-    """Reusable helper that searches Wikipedia and returns structured article summaries."""
-    cleaned_query = query.strip()
-    if not cleaned_query:
-        raise ValueError("Search query must not be empty.")
+def get_relevant_article(query: str) -> str:
+    logger.info("=== Starting Wikipedia article fetch ===")
+    logger.debug(f"Input query={query!r} (length={len(query)})")
 
-    search_params = {
+    if not query or not query.strip():
+        logger.warning("Empty or whitespace-only query provided; returning empty string.")
+        return ""
+
+    params = {
         "action": "query",
+        "generator": "search",
+        "gsrsearch": query,
+        "gsrlimit": 1,
+        "prop": "extracts",
+        "explaintext": 1,
+        "redirects": 1,
         "format": "json",
-        "list": "search",
-        "srsearch": cleaned_query,
-        "srlimit": max_results,
-        "srprop": "wordcount",
     }
 
-    async def _get(http_client: httpx.AsyncClient, params: dict[str, Any]) -> dict[str, Any]:
-        resp = await http_client.get(WIKIPEDIA_API_URL, params=params)
-        resp.raise_for_status()
-        return resp.json()
+    logger.debug(f"Target endpoint: {WIKI_API}")
+    logger.debug(f"Request headers: {HEADERS}")
+    logger.debug(f"Request query params: {json.dumps(params, indent=2)}")
 
-    if client is not None:
-        search_payload = await _get(client, search_params)
-    else:
-        async with httpx.AsyncClient(timeout=timeout, headers=DEFAULT_HEADERS) as temp_client:
-            search_payload = await _get(temp_client, search_params)
-
-    hits = search_payload.get("query", {}).get("search", [])
-    if not hits:
-        return WikipediaSearchResponse(query=cleaned_query, results=[])
-
-    page_ids = [str(hit["pageid"]) for hit in hits if "pageid" in hit]
-    extract_params = {
-        "action": "query",
-        "format": "json",
-        "prop": "extracts|info",
-        "inprop": "url",
-        "pageids": "|".join(page_ids),
-        "explaintext": "1",
-        "exsentences": sentences,
-        "exlimit": len(page_ids),
-    }
-
-    if client is not None:
-        detail_payload = await _get(client, extract_params)
-    else:
-        async with httpx.AsyncClient(timeout=timeout, headers=DEFAULT_HEADERS) as temp_client:
-            detail_payload = await _get(temp_client, extract_params)
-
-    pages = detail_payload.get("query", {}).get("pages", {})
-    word_counts = {
-        int(hit["pageid"]): int(hit.get("wordcount", 0))
-        for hit in hits
-        if "pageid" in hit
-    }
-
-    results: list[WikipediaArticle] = []
-    for pid_str in page_ids:
-        page = pages.get(pid_str)
-        if not isinstance(page, dict) or "missing" in page:
-            continue
-        pid = int(page["pageid"])
-        results.append(
-            WikipediaArticle(
-                page_id=pid,
-                title=str(page.get("title", "")),
-                url=str(page.get("fullurl", f"https://en.wikipedia.org/?curid={pid}")),
-                extract=str(page.get("extract", "")).strip(),
-                word_count=word_counts.get(pid, 0),
-            )
-        )
-
-    return WikipediaSearchResponse(query=cleaned_query, results=results)
-
-
-router = APIRouter(tags=["wikipedia"])
-
-
-@router.get("/wiki/search", response_model=WikipediaSearchResponse)
-async def wiki_search_endpoint(
-    q: str = Query(..., min_length=1, description="Wikipedia search query"),
-    max_results: int = Query(5, ge=1, le=20),
-    sentences: int = Query(3, ge=1, le=10),
-) -> WikipediaSearchResponse:
-    """FastAPI endpoint wrapping search_wikipedia."""
+    start_time = time.perf_counter()
     try:
-        client: httpx.AsyncClient | None = getattr(router, "http_client", None)
-        return await search_wikipedia(
-            query=q,
-            max_results=max_results,
-            sentences=sentences,
-            client=client,
+        logger.info("Sending HTTP GET request to MediaWiki Action API...")
+        res = requests.get(WIKI_API, params=params, headers=HEADERS, timeout=15)
+        elapsed_ms = (time.perf_counter() - start_time) * 1000
+
+        logger.info(
+            f"Received HTTP {res.status_code} ({res.reason}) in {elapsed_ms:.2f} ms"
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Wikipedia request failed: {exc}",
-        ) from exc
+        logger.debug(f"Final resolved URL: {res.url}")
+        logger.debug(f"Response headers: {dict(res.headers)}")
+        logger.debug(f"Raw response byte length: {len(res.content)} bytes")
+
+        if res.status_code == 429:
+            logger.error(
+                f"Rate limited (429)! Retry-After={res.headers.get('Retry-After')}"
+            )
+
+        res.raise_for_status()
+
+    except requests.exceptions.Timeout as e:
+        elapsed_ms = (time.perf_counter() - start_time) * 1000
+        logger.exception(f"Request timed out after {elapsed_ms:.2f} ms: {e}")
+        raise
+    except requests.exceptions.HTTPError as e:
+        logger.exception(f"HTTP error occurred: {e} | Body preview: {res.text[:500]!r}")
+        raise
+    except requests.exceptions.RequestException as e:
+        logger.exception(f"Network/request failure: {e}")
+        raise
+
+    try:
+        payload = res.json()
+        logger.debug(f"Top-level JSON keys: {list(payload.keys())}")
+    except ValueError as e:
+        logger.exception(f"Failed to parse JSON response: {e} | Raw text: {res.text[:500]!r}")
+        raise
+
+    if "warnings" in payload:
+        logger.warning(f"MediaWiki API warnings: {json.dumps(payload['warnings'])}")
+    if "error" in payload:
+        logger.error(f"MediaWiki API error payload: {json.dumps(payload['error'])}")
+
+    query_block = payload.get("query", {})
+    logger.debug(f"'query' block keys: {list(query_block.keys())}")
+
+    if "normalized" in query_block:
+        logger.debug(f"Title normalizations applied: {query_block['normalized']}")
+    if "redirects" in query_block:
+        logger.info(f"Redirects followed: {query_block['redirects']}")
+
+    pages = query_block.get("pages", {})
+    logger.info(f"Number of pages returned in 'pages' dict: {len(pages)}")
+
+    if not pages:
+        logger.warning(f"No matching Wikipedia pages found for query={query!r}.")
+        return ""
+
+    logger.debug(f"Returned page IDs: {list(pages.keys())}")
+    page_id, page = next(iter(pages.items()))
+
+    logger.info(
+        f"Selected page -> pageid={page_id}, title={page.get('title')!r}, ns={page.get('ns')}"
+    )
+    logger.debug(f"Selected page object keys: {list(page.keys())}")
+
+    if "missing" in page:
+        logger.warning(f"Page marked as 'missing' by MediaWiki: {page}")
+
+    extract = page.get("extract", "")
+    line_count = len(extract.splitlines()) if extract else 0
+    word_count = len(extract.split()) if extract else 0
+
+    logger.info(
+        f"Extracted article text: {len(extract)} chars, {word_count} words, {line_count} lines"
+    )
+    logger.debug(f"Extract preview (first 200 chars): {extract[:200]!r}")
+    logger.debug(f"Extract preview (last 200 chars): {extract[-200:]!r}")
+    logger.info("=== Completed Wikipedia article fetch ===")
+
+    return extract
 
 
-# Optional standalone app wiring (matches your lifespan pattern)
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(10.0),
-        headers=DEFAULT_HEADERS,
-    ) as client:
-        app.state.http_client = client
-        router.http_client = client  # type: ignore[attr-defined]
-        yield
-
-
-app = FastAPI(title="Wikipedia Search API", lifespan=lifespan)
-app.include_router(router)
+if __name__ == "__main__":
+    article_text = get_relevant_article(SEARCH_QUERY)
+    logger.info(f"Returned string length to caller: {len(article_text)}")
+    print("\n--- ARTICLE OUTPUT ---\n")
+    print(article_text)
